@@ -1,0 +1,21 @@
+server:
+  port: 3000
+spring:
+  application:
+    name: academic-service
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/sga_academic}
+    username: ${DATABASE_USER:sga_academic}
+    password: ${DATABASE_PASSWORD:local-only}
+  flyway:
+    enabled: true
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never

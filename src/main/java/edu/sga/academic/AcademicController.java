@@ -189,7 +189,9 @@ public class AcademicController {
     @GetMapping("/courses/{courseId}/cuts")
     public Map<String, Object> getCuts(@PathVariable long courseId) {
         course(courseId);
-        return Map.of("items", cutRows(courseId));
+        Integer grades = jdbc.queryForObject("SELECT count(*) FROM academic_grade g JOIN grading_cut c ON c.id=g.cut_id WHERE c.course_id=?", Integer.class, courseId);
+        int count = grades == null ? 0 : grades;
+        return Map.of("items", cutRows(courseId), "gradeCount", count, "canEdit", count == 0);
     }
 
     @PatchMapping("/courses/{courseId}/cuts")

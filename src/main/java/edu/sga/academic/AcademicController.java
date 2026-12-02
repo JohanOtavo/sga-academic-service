@@ -10,6 +10,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
@@ -22,6 +26,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.RestClient;
@@ -157,8 +162,13 @@ public class AcademicController {
 
     @PostMapping("/courses/{courseId}/enrollments")
     @Transactional
-    public ResponseEntity<Map<String, Object>> enroll(@PathVariable long courseId, @RequestBody Map<String, Object> body) {
+    public ResponseEntity<Map<String, Object>> enroll(@PathVariable long courseId, @RequestBody Map<String, Object> body,
+            @RequestHeader("Idempotency-Key") String idempotencyKey) {
         long studentId = number(body.get("studentPersonId"), "studentPersonId");
+        String operation = "enrollment:create";
+        String requestHash = sha256(operation + ":" + courseId + ":" + studentId);
+        IdempotentResponse replay = acquireIdempotency(operation, idempotencyKey, requestHash);
+        if (replay != null) return ResponseEntity.status(replay.status()).body(replay.body());
         jdbc.queryForObject("SELECT id FROM academic_course WHERE id=? FOR UPDATE", Long.class, courseId);
         Map<String, Object> course = course(courseId);
         if (!"ACTIVO".equals(course.get("period_status")) || !"DISPONIBLE".equals(course.get("status"))) fail(HttpStatus.CONFLICT, "COURSE_NOT_AVAILABLE", "El curso debe estar disponible en un período activo.");
@@ -172,18 +182,27 @@ public class AcademicController {
         Integer enrolled = jdbc.queryForObject("SELECT count(*) FROM enrollment WHERE course_id=? AND status='ACTIVA'", Integer.class, courseId);
         if (enrolled != null && enrolled >= (Integer) course.get("capacity")) fail(HttpStatus.CONFLICT, "COURSE_FULL", "El curso no tiene cupos disponibles.");
         Long id = jdbc.queryForObject("INSERT INTO enrollment(course_id,student_person_id) VALUES(?,?) RETURNING id", Long.class, courseId, studentId);
-        return ResponseEntity.status(HttpStatus.CREATED).body(enrollmentView(jdbc.queryForMap("SELECT * FROM enrollment WHERE id=?", id)));
+        Map<String,Object> result = enrollmentView(jdbc.queryForMap("SELECT * FROM enrollment WHERE id=?", id));
+        storeIdempotency(operation, idempotencyKey, requestHash, HttpStatus.CREATED.value(), result);
+        return ResponseEntity.status(HttpStatus.CREATED).body(result);
     }
 
     @PatchMapping("/enrollments/{enrollmentId}/cancel")
     @Transactional
-    public Map<String, Object> cancel(@PathVariable long enrollmentId) {
+    public ResponseEntity<Map<String, Object>> cancel(@PathVariable long enrollmentId,
+            @RequestHeader("Idempotency-Key") String idempotencyKey) {
+        String operation = "enrollment:cancel";
+        String requestHash = sha256(operation + ":" + enrollmentId);
+        IdempotentResponse replay = acquireIdempotency(operation, idempotencyKey, requestHash);
+        if (replay != null) return ResponseEntity.status(replay.status()).body(replay.body());
         Map<String, Object> enrollment;
         try { enrollment = jdbc.queryForMap("SELECT * FROM enrollment WHERE id=? FOR UPDATE", enrollmentId); }
-        catch (org.springframework.dao.EmptyResultDataAccessException exception) { fail(HttpStatus.NOT_FOUND, "ENROLLMENT_NOT_FOUND", "No se encontró la matrícula."); return Map.of(); }
+        catch (org.springframework.dao.EmptyResultDataAccessException exception) { fail(HttpStatus.NOT_FOUND, "ENROLLMENT_NOT_FOUND", "No se encontró la matrícula."); return ResponseEntity.notFound().build(); }
         if (!"ACTIVA".equals(enrollment.get("status"))) fail(HttpStatus.CONFLICT, "ENROLLMENT_ALREADY_CANCELLED", "La matrícula ya fue cancelada.");
         jdbc.update("UPDATE enrollment SET status='CANCELADA',cancelled_at=now() WHERE id=?", enrollmentId);
-        return enrollmentView(jdbc.queryForMap("SELECT * FROM enrollment WHERE id=?", enrollmentId));
+        Map<String,Object> result = enrollmentView(jdbc.queryForMap("SELECT * FROM enrollment WHERE id=?", enrollmentId));
+        storeIdempotency(operation, idempotencyKey, requestHash, HttpStatus.OK.value(), result);
+        return ResponseEntity.ok(result);
     }
 
     @GetMapping("/courses/{courseId}/cuts")
@@ -311,6 +330,48 @@ public class AcademicController {
     private void requireRole(String role) { if(!role.equals(request.getHeader("X-SGA-Authorized-Role"))) fail(HttpStatus.FORBIDDEN,"ROLE_REQUIRED","No tienes permiso para esta operación."); }
     private long authorizedPerson() { try { return Long.parseLong(request.getHeader("X-SGA-Authorized-Person")); } catch(RuntimeException e){ fail(HttpStatus.UNAUTHORIZED,"SESSION_REQUIRED","La sesión no identifica una persona válida."); return 0; } }
     private static BigDecimal decimal(Object value) { try { return value==null?null:new BigDecimal(value.toString()); } catch(RuntimeException e){ return null; } }
+
+    private IdempotentResponse acquireIdempotency(String operation, String key, String requestHash) {
+        if (key == null || !key.matches("[A-Za-z0-9._:-]{8,128}")) {
+            fail(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED", "Incluye una clave de idempotencia válida para esta operación.");
+        }
+        jdbc.execute("SELECT pg_advisory_xact_lock(hashtextextended('" + operation + ":" + key + "', 981241))");
+        Map<String,Object> stored;
+        try {
+            stored = jdbc.queryForMap("""
+                    SELECT request_hash,response_status,response_body->>'enrollmentId' AS enrollment_id,
+                        response_body->>'courseId' AS course_id,response_body->>'studentPersonId' AS student_person_id,
+                        response_body->>'status' AS enrollment_status,response_body->>'enrolledAt' AS enrolled_at,
+                        response_body->>'cancelledAt' AS cancelled_at
+                    FROM idempotency_request WHERE operation=? AND idempotency_key=?
+                    """, operation, key);
+        } catch (org.springframework.dao.EmptyResultDataAccessException ignored) {
+            return null;
+        }
+        if (!requestHash.equals(stored.get("request_hash").toString().trim())) {
+            fail(HttpStatus.CONFLICT, "IDEMPOTENCY_KEY_REUSED", "La clave ya fue usada con otros datos.");
+        }
+        Map<String,Object> body = new HashMap<>();
+        body.put("enrollmentId", stored.get("enrollment_id")); body.put("courseId", stored.get("course_id"));
+        body.put("studentPersonId", stored.get("student_person_id")); body.put("status", stored.get("enrollment_status"));
+        body.put("enrolledAt", stored.get("enrolled_at")); body.put("cancelledAt", stored.get("cancelled_at"));
+        return new IdempotentResponse(((Number) stored.get("response_status")).intValue(), body);
+    }
+
+    private void storeIdempotency(String operation, String key, String requestHash, int status, Map<String,Object> body) {
+        jdbc.update("""
+                INSERT INTO idempotency_request(operation,idempotency_key,request_hash,response_status,response_body)
+                VALUES(?,?,?,?,jsonb_build_object('enrollmentId',?::text,'courseId',?::text,'studentPersonId',?::text,'status',?::text,'enrolledAt',?::text,'cancelledAt',?::text))
+                """, operation, key, requestHash, status, body.get("enrollmentId"), body.get("courseId"),
+                body.get("studentPersonId"), body.get("status"), body.get("enrolledAt"), body.get("cancelledAt"));
+    }
+
+    private static String sha256(String value) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8))); }
+        catch (NoSuchAlgorithmException exception) { throw new IllegalStateException("SHA-256 no está disponible.", exception); }
+    }
+
+    private record IdempotentResponse(int status, Map<String,Object> body) {}
 
     private Map<String, Object> period(long id) {
         try { return jdbc.queryForMap("SELECT * FROM academic_period WHERE id=?", id); }

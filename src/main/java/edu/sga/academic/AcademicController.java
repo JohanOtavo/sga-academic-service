@@ -10,10 +10,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
@@ -166,7 +162,7 @@ public class AcademicController {
             @RequestHeader("Idempotency-Key") String idempotencyKey) {
         long studentId = number(body.get("studentPersonId"), "studentPersonId");
         String operation = "enrollment:create";
-        String requestHash = sha256(operation + ":" + courseId + ":" + studentId);
+        String requestHash = IdempotencyKeys.requestHash(operation, Long.toString(courseId), Long.toString(studentId));
         IdempotentResponse replay = acquireIdempotency(operation, idempotencyKey, requestHash);
         if (replay != null) return ResponseEntity.status(replay.status()).body(replay.body());
         jdbc.queryForObject("SELECT id FROM academic_course WHERE id=? FOR UPDATE", Long.class, courseId);
@@ -192,7 +188,7 @@ public class AcademicController {
     public ResponseEntity<Map<String, Object>> cancel(@PathVariable long enrollmentId,
             @RequestHeader("Idempotency-Key") String idempotencyKey) {
         String operation = "enrollment:cancel";
-        String requestHash = sha256(operation + ":" + enrollmentId);
+        String requestHash = IdempotencyKeys.requestHash(operation, Long.toString(enrollmentId));
         IdempotentResponse replay = acquireIdempotency(operation, idempotencyKey, requestHash);
         if (replay != null) return ResponseEntity.status(replay.status()).body(replay.body());
         Map<String, Object> enrollment;
@@ -332,7 +328,7 @@ public class AcademicController {
     private static BigDecimal decimal(Object value) { try { return value==null?null:new BigDecimal(value.toString()); } catch(RuntimeException e){ return null; } }
 
     private IdempotentResponse acquireIdempotency(String operation, String key, String requestHash) {
-        if (key == null || !key.matches("[A-Za-z0-9._:-]{8,128}")) {
+        if (!IdempotencyKeys.isValidKey(key)) {
             fail(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED", "Incluye una clave de idempotencia válida para esta operación.");
         }
         jdbc.execute("SELECT pg_advisory_xact_lock(hashtextextended('" + operation + ":" + key + "', 981241))");
@@ -364,11 +360,6 @@ public class AcademicController {
                 VALUES(?,?,?,?,jsonb_build_object('enrollmentId',?::text,'courseId',?::text,'studentPersonId',?::text,'status',?::text,'enrolledAt',?::text,'cancelledAt',?::text))
                 """, operation, key, requestHash, status, body.get("enrollmentId"), body.get("courseId"),
                 body.get("studentPersonId"), body.get("status"), body.get("enrolledAt"), body.get("cancelledAt"));
-    }
-
-    private static String sha256(String value) {
-        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8))); }
-        catch (NoSuchAlgorithmException exception) { throw new IllegalStateException("SHA-256 no está disponible.", exception); }
     }
 
     private record IdempotentResponse(int status, Map<String,Object> body) {}

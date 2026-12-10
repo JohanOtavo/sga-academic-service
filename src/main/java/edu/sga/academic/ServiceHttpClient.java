@@ -6,12 +6,12 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
 /** Bounded, reusable HTTP transport for synchronous calls to sibling services. */
-final class ServiceHttpClient {
+public final class ServiceHttpClient {
     private static final JdkClientHttpRequestFactory REQUEST_FACTORY = createRequestFactory();
 
     private ServiceHttpClient() {}
 
-    static RestClient create(String baseUrl) {
+    public static RestClient create(String baseUrl) {
         return RestClient.builder().baseUrl(baseUrl).requestFactory(REQUEST_FACTORY).build();
     }
 

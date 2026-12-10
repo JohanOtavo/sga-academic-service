@@ -1,4 +1,4 @@
-package edu.sga.academic;
+package edu.sga.academic.domain;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;

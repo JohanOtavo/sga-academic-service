@@ -246,8 +246,10 @@ public class AcademicController {
         List<Map<String,Object>> cuts=cutRows(courseId);
         List<Map<String,Object>> rows=jdbc.queryForList("SELECT e.id enrollment_id,e.student_person_id,e.status FROM enrollment e WHERE e.course_id=? AND e.status='ACTIVA' ORDER BY e.student_person_id",courseId);
         Map<String,String> names=personNames(rows.stream().map(r->r.get("student_person_id").toString()).toList());
+        List<Long> enrollmentIds=rows.stream().map(r->((Number)r.get("enrollment_id")).longValue()).toList();
+        Map<Long,List<Map<String,Object>>> gradesByEnrollment=gradeViews(enrollmentIds);
         List<Map<String,Object>> students=new ArrayList<>();
-        for(Map<String,Object> row:rows){ long eid=((Number)row.get("enrollment_id")).longValue(); Map<String,Object> item=new HashMap<>(); item.put("enrollmentId",Long.toString(eid)); item.put("studentPersonId",row.get("student_person_id").toString()); item.put("studentName",names.getOrDefault(row.get("student_person_id").toString(),"Estudiante")); item.put("grades",gradeView(eid)); students.add(item); }
+        for(Map<String,Object> row:rows){ long eid=((Number)row.get("enrollment_id")).longValue(); Map<String,Object> item=new HashMap<>(); item.put("enrollmentId",Long.toString(eid)); item.put("studentPersonId",row.get("student_person_id").toString()); item.put("studentName",names.getOrDefault(row.get("student_person_id").toString(),"Estudiante")); item.put("grades",gradesByEnrollment.getOrDefault(eid,List.of())); students.add(item); }
         return Map.of("course",courseView(course(courseId)),"cuts",cuts,"students",students);
     }
 
@@ -288,25 +290,59 @@ public class AcademicController {
         Map<String,Object> row=course(courseId); if(row.get("teacher_person_id")==null||Long.parseLong(row.get("teacher_person_id").toString())!=teacherId) fail(HttpStatus.FORBIDDEN,"COURSE_NOT_ASSIGNED","Solo el docente titular puede consultar y registrar notas."); return row;
     }
 
-    private List<Map<String,Object>> gradeView(long enrollmentId) {
-        List<Map<String,Object>> stored=new ArrayList<>();
-        for(Map<String,Object> row:jdbc.queryForList("SELECT c.id cut_id,c.number,c.weight,c.description,g.value,g.status FROM grading_cut c LEFT JOIN academic_grade g ON g.cut_id=c.id AND g.enrollment_id=? WHERE c.course_id=(SELECT course_id FROM enrollment WHERE id=?) ORDER BY c.number",enrollmentId,enrollmentId)){
-            Map<String,Object> item=new HashMap<>(); item.put("cutId",row.get("cut_id").toString()); item.put("number",row.get("number")); item.put("weight",row.get("weight")); item.put("description",row.get("description")); item.put("value",row.get("value")==null?null:((BigDecimal)row.get("value")).setScale(1).toPlainString()); item.put("status",row.get("status")==null?"PENDIENTE":row.get("status")); stored.add(item);
-        } return stored;
+    private Map<Long,List<Map<String,Object>>> gradeViews(List<Long> enrollmentIds) {
+        Map<Long,List<Map<String,Object>>> result=new HashMap<>();
+        for(Long enrollmentId:enrollmentIds) result.put(enrollmentId,new ArrayList<>());
+        if(enrollmentIds.isEmpty()) return result;
+        String placeholders=String.join(",",java.util.Collections.nCopies(enrollmentIds.size(),"?"));
+        String sql="SELECT e.id enrollment_id,c.id cut_id,c.number,c.weight,c.description,g.value,g.status "
+                +"FROM enrollment e JOIN grading_cut c ON c.course_id=e.course_id "
+                +"LEFT JOIN academic_grade g ON g.cut_id=c.id AND g.enrollment_id=e.id "
+                +"WHERE e.id IN ("+placeholders+") ORDER BY e.id,c.number";
+        for(Map<String,Object> row:jdbc.queryForList(sql,enrollmentIds.toArray())) {
+            long enrollmentId=((Number)row.get("enrollment_id")).longValue();
+            Map<String,Object> item=new HashMap<>();
+            item.put("cutId",row.get("cut_id").toString()); item.put("number",row.get("number"));
+            item.put("weight",row.get("weight")); item.put("description",row.get("description"));
+            item.put("value",row.get("value")==null?null:((BigDecimal)row.get("value")).setScale(1).toPlainString());
+            item.put("status",row.get("status")==null?"PENDIENTE":row.get("status"));
+            result.get(enrollmentId).add(item);
+        }
+        return result;
     }
 
     @SuppressWarnings("unchecked")
     private Map<String,String> personNames(List<String> ids) {
-        Map<String,String> result=new HashMap<>(); if(ids.isEmpty()) return result;
-        String url=System.getenv().getOrDefault("PEOPLE_SERVICE_URL","http://people-service:3000"); String token=System.getenv().getOrDefault("SERVICE_API_TOKEN","");
-        try { Map<String,Object> response=RestClient.create(url).get().uri(builder->builder.path("/v1/people/internal/batch").queryParam("personIds",String.join(",",ids)).build()).header("X-SGA-Service-Token",token).retrieve().body(Map.class); if(response!=null&&response.get("items") instanceof List<?> items) for(Object value:items) if(value instanceof Map<?,?> row) result.put(row.get("personId").toString(),text(row.get("firstNames"))+" "+text(row.get("lastNames"))); return result; }
-        catch(RestClientException exception){ fail(HttpStatus.SERVICE_UNAVAILABLE,"PEOPLE_SERVICE_UNAVAILABLE","No fue posible cargar los nombres de la lista."); } return result;
+        Map<String,String> result=new HashMap<>();
+        if(ids.isEmpty()) return result;
+        String url=System.getenv().getOrDefault("PEOPLE_SERVICE_URL","http://people-service:3000");
+        String token=System.getenv().getOrDefault("SERVICE_API_TOKEN","");
+        try {
+            for(int start=0;start<ids.size();start+=100) {
+                List<String> batch=ids.subList(start,Math.min(start+100,ids.size()));
+                Map<String,Object> response=ServiceHttpClient.create(url).get()
+                        .uri(builder->builder.path("/v1/people/internal/batch")
+                                .queryParam("personIds",String.join(",",batch)).build())
+                        .header("X-SGA-Service-Token",token).retrieve().body(Map.class);
+                if(response!=null&&response.get("items") instanceof List<?> items) {
+                    for(Object value:items) if(value instanceof Map<?,?> row) {
+                        result.put(row.get("personId").toString(),text(row.get("firstNames"))+" "+text(row.get("lastNames")));
+                    }
+                }
+            }
+            return result;
+        } catch(RestClientException exception) {
+            fail(HttpStatus.SERVICE_UNAVAILABLE,"PEOPLE_SERVICE_UNAVAILABLE","No fue posible cargar los nombres de la lista.");
+            return result;
+        }
     }
 
     private Map<String,Object> studentResults(long studentId) {
         List<Map<String,Object>> rows=jdbc.queryForList("SELECT e.id enrollment_id,e.status enrollment_status,e.final_grade,e.approved,c.id course_id,c.code,c.name,c.credits,p.id period_id,p.code period_code,p.name period_name,p.status period_status FROM enrollment e JOIN academic_course c ON c.id=e.course_id JOIN academic_period p ON p.id=c.period_id WHERE e.student_person_id=? ORDER BY p.start_date DESC,c.code",studentId);
+        List<Long> enrollmentIds=rows.stream().map(r->((Number)r.get("enrollment_id")).longValue()).toList();
+        Map<Long,List<Map<String,Object>>> gradesByEnrollment=gradeViews(enrollmentIds);
         List<Map<String,Object>> courses=new ArrayList<>(); Map<Long,BigDecimal> totals=new LinkedHashMap<>(); Map<Long,Integer> creditTotals=new HashMap<>(); Map<Long,Map<String,Object>> periods=new HashMap<>();
-        for(Map<String,Object> row:rows){ long eid=((Number)row.get("enrollment_id")).longValue(); List<Map<String,Object>> grades=gradeView(eid); BigDecimal contribution=BigDecimal.ZERO; boolean complete=!grades.isEmpty();
+        for(Map<String,Object> row:rows){ long eid=((Number)row.get("enrollment_id")).longValue(); List<Map<String,Object>> grades=gradesByEnrollment.getOrDefault(eid,List.of()); BigDecimal contribution=BigDecimal.ZERO; boolean complete=!grades.isEmpty();
             for(Map<String,Object> grade:grades){ if(grade.get("value")==null){complete=false;continue;} BigDecimal val=new BigDecimal(grade.get("value").toString()); BigDecimal weight=new BigDecimal(grade.get("weight").toString()); contribution=contribution.add(val.multiply(weight).divide(new BigDecimal("100"),4,RoundingMode.HALF_UP)); }
             contribution=contribution.setScale(1,RoundingMode.HALF_UP); Map<String,Object> item=new HashMap<>(); item.put("enrollmentId",Long.toString(eid));item.put("courseId",row.get("course_id").toString());item.put("courseCode",row.get("code"));item.put("courseName",row.get("name"));item.put("credits",row.get("credits"));item.put("periodCode",row.get("period_code"));item.put("periodName",row.get("period_name"));item.put("periodStatus",row.get("period_status"));item.put("status",row.get("enrollment_status"));item.put("grades",grades);item.put("weightedContribution",contribution.toPlainString());item.put("finalGrade",row.get("final_grade")==null?null:row.get("final_grade").toString());item.put("approved",row.get("approved"));item.put("complete",complete);courses.add(item);
             if(complete){ long pid=((Number)row.get("period_id")).longValue(); int c=((Number)row.get("credits")).intValue(); totals.merge(pid,contribution.multiply(BigDecimal.valueOf(c)),BigDecimal::add); creditTotals.merge(pid,c,Integer::sum); Map<String,Object> info=new HashMap<>(); info.put("periodId",Long.toString(pid));info.put("periodCode",row.get("period_code"));info.put("periodName",row.get("period_name"));info.put("status",row.get("period_status"));periods.put(pid,info); }
@@ -405,7 +441,7 @@ public class AcademicController {
         String token = System.getenv().getOrDefault("SERVICE_API_TOKEN", "");
         if (token.length() < 32) fail(HttpStatus.SERVICE_UNAVAILABLE, "PEOPLE_SERVICE_UNAVAILABLE", "No fue posible validar la persona.");
         try {
-            Map<String, Object> result = RestClient.create(url).get().uri("/v1/people/{id}", id)
+            Map<String, Object> result = ServiceHttpClient.create(url).get().uri("/v1/people/{id}", id)
                     .header("X-SGA-Service-Token", token).retrieve().body(Map.class);
             if (result == null) fail(HttpStatus.SERVICE_UNAVAILABLE, "PEOPLE_SERVICE_UNAVAILABLE", "No fue posible validar la persona.");
             return result;
